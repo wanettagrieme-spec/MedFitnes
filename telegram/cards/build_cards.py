@@ -37,7 +37,7 @@ ICONS = {
     "29": ["thermometer-snowflake", "repeat", "timer", "circle-alert"],
     "30": ["salad", "beef", "wheat", "droplet"],
     "31": ["shirt", "flame", "activity", "snowflake"],
-    "32": ["gift", "calendar-clock", "phone-call", "chart-column"],
+    "32": ["gift", "calendar-clock", "link", "chart-column"],
     "33": ["trending-down", "scale", "calendar-clock", "message-circle"],
     "34": ["person-standing", "bone", "brain", "dumbbell"],
     "35": ["move-horizontal", "bone", "timer", "circle-alert"],
