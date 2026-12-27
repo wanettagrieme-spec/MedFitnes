@@ -37,7 +37,7 @@ git, синхронизированное время, исходящий дос�
    существующим безопасным способом. Проверить publish.py и ревизию.
 2. Создать файл `$HOME/.config/medfit-publisher/publisher.env` (0600) с
    TELEGRAM_BOT_TOKEN и TELEGRAM_CHANNEL=@MedFitnes. Не печатать содержимое.
-3. Провести `python3 -m unittest discover -s telegram/publisher -p test_publish.py`.
+3. Провести `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s telegram/publisher -p test_publish.py`.
    Проверить право бота только чтением через CHECK_ONLY=1 с уже подключённым
    секретом; предварительно проверить dry run. Не отправлять тест в рабочий канал.
 4. Скопировать проверенные units в `$HOME/.config/systemd/user/`.
