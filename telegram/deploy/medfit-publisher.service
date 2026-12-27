@@ -1,0 +1,15 @@
+[Unit]
+Description=MedFitnes Telegram: публикация одного наступившего поста
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/medfit-publisher/MedFitnes
+EnvironmentFile=%h/.config/medfit-publisher/publisher.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=GIT_TERMINAL_PROMPT=0
+ExecStart=/bin/sh %h/medfit-publisher/MedFitnes/telegram/deploy/run-on-server.sh
+TimeoutStartSec=1800
+UMask=0077
+NoNewPrivileges=true

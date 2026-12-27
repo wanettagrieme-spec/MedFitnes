@@ -1,0 +1,13 @@
+[Unit]
+Description=MedFitnes: 10:00 МСК, повторы каждые 5 минут до 10:55 и ежечасно далее
+
+[Timer]
+OnCalendar=*-*-* 07:00/5:00 UTC
+OnCalendar=*-*-* 08..20:15:00 UTC
+Persistent=true
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=medfit-publisher.service
+
+[Install]
+WantedBy=timers.target

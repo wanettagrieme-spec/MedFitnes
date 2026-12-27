@@ -2,8 +2,10 @@ name: Публикация в Telegram (@MedFitnes)
 
 on:
   schedule:
-    # каждый день в 06:45 UTC = 09:45 по Москве; публикует пост, если его дата наступила
-    - cron: "45 6 * * *"
+    # Резерв после 10:00 МСК (основной серверный таймер — в 07:00 UTC).
+    # Несколько независимых слотов: GitHub может задержать/пропустить запуск.
+    - cron: "2,17,47 7 * * *"
+    - cron: "17 9,13,17 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -28,12 +30,18 @@ concurrency:
 
 jobs:
   publish:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Проверяем механизм без отправки
+        run: python -m unittest discover -s telegram/publisher -p 'test_publish.py'
       - name: Публикуем пост
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -42,12 +50,3 @@ jobs:
           POST_ID: ${{ inputs.post_id }}
           CHECK_ONLY: ${{ inputs.check_only && '1' || '0' }}
         run: python telegram/publisher/publish.py
-      - name: Отмечаем «опубликовано» в расписании
-        run: |
-          if ! git diff --quiet telegram/schedule/posts.json; then
-            git config user.name "medfitnes-bot"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add telegram/schedule/posts.json
-            git commit -m "Опубликован пост в @MedFitnes"
-            git push
-          fi

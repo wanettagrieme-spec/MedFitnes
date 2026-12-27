@@ -2,9 +2,9 @@
 """Публикация постов канала @MedFitnes по расписанию.
 
 Берёт из telegram/schedule/posts.json самый ранний пост со статусом "pending",
-у которого дата уже наступила (по Москве), публикует его в канал и отмечает
-"published". За один запуск — не больше одного поста, поэтому пропущенные дни
-догоняются постепенно, а не пачкой.
+у которого дата и время уже наступили (по Москве), публикует его в канал.
+Перед отправкой фиксирует попытку в origin/main; неопределённый результат
+блокирует повторную отправку до сверки. За один запуск — один пост.
 
 Если у поста есть audio_file или video_file (путь от папки telegram/), после
 карточки отдельным сообщением уходит аудио (название = заголовок поста) или
@@ -15,7 +15,7 @@
   TELEGRAM_BOT_TOKEN — токен бота (секрет репозитория, в коде не хранится)
   TELEGRAM_CHANNEL   — канал, по умолчанию @MedFitnes
   DRY_RUN=1          — только показать, что было бы опубликовано
-  POST_ID            — опубликовать конкретный пост (для ручного запуска)
+  POST_ID            — выбрать конкретный пост (время всё равно проверяется)
 """
 import datetime as dt
 import html
@@ -59,7 +59,16 @@ def api(token, method, data=None, files=None):
         with urllib.request.urlopen(req, timeout=300 if files else 60) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
-        return json.loads(e.read() or b"{}") or {"ok": False, "description": str(e)}
+        # 5xx, обрыв или неполный ответ не доказывают, что сообщение не принято.
+        if e.code >= 500:
+            raise RuntimeError("Telegram: неопределённый результат (HTTP 5xx)") from None
+        try:
+            result = json.loads(e.read())
+        except (ValueError, OSError):
+            raise RuntimeError("Telegram: неопределённый ответ HTTP") from None
+        if result.get("ok") is not False or result.get("error_code") != e.code:
+            raise RuntimeError("Telegram: неопределённый ответ HTTP") from None
+        return result
 
 
 def caption(post):
@@ -74,9 +83,11 @@ def send(token, channel, post):
     local = post.get("photo_file") and (POSTS.parents[1] / post["photo_file"])
     if local and local.exists():
         return api(token, "sendPhoto", data, files={"photo": (local.name, local.read_bytes())})
+    if post.get("photo_file"):
+        raise FileNotFoundError(f"Пост {post['id']}: локальная карточка отсутствует.")
     if post.get("photo_url"):
         res = api(token, "sendPhoto", {**data, "photo": post["photo_url"]})
-        if res.get("ok"):
+        if res.get("ok") or res.get("error_code") != 400:
             return res
         print(f"Telegram не смог забрать картинку по ссылке ({res.get('description')}), загружаю файлом…")
         with urllib.request.urlopen(post["photo_url"], timeout=60) as r:
@@ -167,6 +178,133 @@ def check():
         sys.exit(f"Бот в {channel} со статусом «{st.get('status')}» без права публикации — сделайте его администратором.")
 
 
+def due_time(post):
+    return dt.datetime.fromisoformat(f"{post['date']}T{post['time']}").replace(tzinfo=MSK)
+
+
+def repo_git(*args):
+    subprocess.run(["git", "-C", str(TELEGRAM.parent), *args], check=True)
+
+
+def persist(posts, message):
+    """Сначала durable Git commit/push, только затем следующий сетевой шаг.
+
+    Без force: конкурентный update origin/main отвергает push. Не повторяем
+    отправку после неудачного подтверждения — reservation остаётся на remote.
+    """
+    POSTS.write_text(json.dumps(posts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    repo_git("add", "telegram/schedule/posts.json")
+    repo_git("-c", "user.name=medfitnes-bot",
+             "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+             "commit", "-m", message)
+    repo_git("push", "origin", "HEAD:refs/heads/main")
+
+
+def select_due(posts, now, want=""):
+    """Не обходим время даже при POST_ID. Вложения ожидают после карточки."""
+    queue = []
+    for p in posts:
+        if want and str(p["id"]) != want:
+            continue
+        if p["status"] == "pending" or (p["status"] == "published" and p.get("media_state") == "pending"):
+            if due_time(p) <= now:
+                retry = p.get("retry_after")
+                if not retry or dt.datetime.fromisoformat(retry) <= now:
+                    queue.append(p)
+    return sorted(queue, key=lambda p: (due_time(p), p["id"]))
+
+
+def report_queue(posts, now):
+    pending = [p for p in posts if p["status"] == "pending"]
+    blocked = [p["id"] for p in posts if p["status"] in ("publishing", "blocked")
+               or p.get("media_state") in ("publishing", "blocked")]
+    if pending:
+        last = max(due_time(p) for p in pending)
+        days = (last.date() - now.date()).days
+        print(f"Очередь: {len(pending)}; до {last.date()}, запас {days} дн.")
+        if days < 14:
+            print("::warning::Запас утверждённых постов менее 14 дней.")
+    else:
+        print("::warning::Нет утверждённых постов в очереди.")
+    if blocked:
+        print(f"::error::Требуется сверка Telegram для постов: {blocked}")
+    return blocked
+
+
+def preflight(post):
+    """Проверяем карточку, подпись и вложения до резервирования."""
+    caption(post)
+    if post.get("photo_file"):
+        path = TELEGRAM / post["photo_file"]
+        if not path.is_file() or not path.stat().st_size:
+            sys.exit(f"Пост {post['id']}: отсутствует или пуста карточка {post['photo_file']}.")
+    elif not post.get("photo_url"):
+        sys.exit(f"Пост {post['id']}: нет изображения.")
+    attached = media(post)
+    if post.get("media_planned") and not attached:
+        sys.exit(f"Пост {post['id']}: запланированное вложение отсутствует.")
+    if attached:
+        kind, path = attached
+        if not path.is_file() or not path.stat().st_size:
+            sys.exit(f"Пост {post['id']}: вложение отсутствует или пусто.")
+        if path.stat().st_size > FILE_LIMIT and (kind == "audio" or not shutil.which("ffmpeg")):
+            sys.exit(f"Пост {post['id']}: вложение превышает лимит, подготовьте заранее.")
+    return attached
+
+
+def attempt(posts, post, field, operation, on_success):
+    """At-most-once при неоднозначном ответе; 429 можно повторять по retry_after."""
+    label = "карточка" if field == "status" else "вложение"
+    post[field] = "publishing"
+    # Уникальный идентификатор исключает одинаковый SHA резерва у двух раннеров.
+    post["attempt_id" if field == "status" else "media_attempt_id"] = uuid.uuid4().hex
+    post["attempted_at" if field == "status" else "media_attempted_at"] = dt.datetime.now(MSK).isoformat(timespec="seconds")
+    post.pop("retry_after", None)
+    persist(posts, f"MedFitnes: резерв №{post['id']} ({label})")
+    try:
+        response = operation()
+        if response.get("ok") is True:
+            result = response["result"]
+            on_success(result)
+            persist(posts, f"MedFitnes: подтверждение №{post['id']} ({label})")
+            return
+        # Только явное подтверждение Telegram об отказе допускает повтор.
+        code = response.get("error_code")
+        if response.get("ok") is not False or not isinstance(code, int) or not 400 <= code < 500:
+            raise RuntimeError("Неопределённый ответ Telegram")
+    except Exception:
+        # На remote остаётся publishing. Не печатаем исключение с URL/токеном.
+        sys.exit(f"Пост {post['id']}, {label}: результат неизвестен. Сверить канал; автоматический повтор запрещён.")
+    if code == 429:
+        delay = max(60, int(response.get("parameters", {}).get("retry_after", 60)))
+        post[field] = "pending"
+        post["retry_after"] = (dt.datetime.now(MSK) + dt.timedelta(seconds=delay)).isoformat(timespec="seconds")
+    else:
+        post[field] = "blocked"
+        post["error_code" if field == "status" else "media_error_code"] = code
+    persist(posts, f"MedFitnes: отказ №{post['id']} ({label}, HTTP {code})")
+    sys.exit(f"Пост {post['id']}, {label}: Telegram отказал (HTTP {code}).")
+
+
+def publish_one(posts, post, attached, token, channel):
+    if post["status"] == "pending":
+        def card_ok(result):
+            published = dt.datetime.fromtimestamp(result["date"], MSK).isoformat(timespec="seconds")
+            message_id = result["message_id"]
+            post.update(status="published", published_at=published, message_id=message_id)
+            if attached:
+                post["media_state"] = "pending"
+        attempt(posts, post, "status", lambda: send(token, channel, post), card_ok)
+        print(f"Опубликовано: https://t.me/{channel.lstrip('@')}/{post['message_id']}")
+    if attached and post.get("media_state") == "pending":
+        def media_ok(result):
+            published = dt.datetime.fromtimestamp(result["date"], MSK).isoformat(timespec="seconds")
+            message_id = result["message_id"]
+            post.update(media_state="published", media_published_at=published, media_message_id=message_id)
+        attempt(posts, post, "media_state", lambda: send_media(token, channel, post, *attached), media_ok)
+        print(f"Вложение: https://t.me/{channel.lstrip('@')}/{post['media_message_id']}")
+
+
 def main():
     if sys.argv[1:2] == ["shrink"]:
         src = Path(sys.argv[2])
@@ -178,52 +316,32 @@ def main():
         return check()
     posts = json.loads(POSTS.read_text(encoding="utf-8"))
     now = dt.datetime.now(MSK)
-    today = now.date().isoformat()
+    blocked = report_queue(posts, now)
     want = os.environ.get("POST_ID", "").strip()
-    if want:
-        queue = [p for p in posts if str(p["id"]) == want and p["status"] == "pending"]
-    else:
-        queue = sorted((p for p in posts if p["status"] == "pending" and p["date"] <= today),
-                       key=lambda p: (p["date"], p["id"]))
-    left = sum(p["status"] == "pending" for p in posts)
+    queue = select_due(posts, now, want)
     if not queue:
-        print(f"{today}: публиковать нечего. В очереди {left} пост(ов).")
+        print(f"{now.isoformat(timespec='minutes')}: публикаций к этому времени нет.")
+        if blocked:
+            sys.exit("Есть публикации, ожидающие сверки.")
         return
     post = queue[0]
-    attached = media(post)
-    print(f"К публикации: №{post['id']} ({post['date']}) «{post['title']}»")
-    if attached:
-        kind, path = attached
-        size = path.stat().st_size
-        note = "больше 50 МБ — будет пережато ffmpeg" if kind == "video" and size > FILE_LIMIT else \
-            "больше 50 МБ — Telegram не примет" if size > FILE_LIMIT else "в лимите"
-        print(f"После карточки: {'аудио' if kind == 'audio' else 'видео'} {path.relative_to(TELEGRAM)}, {mb(size)} ({note})")
+    attached = preflight(post)
+    print(f"К публикации: №{post['id']} ({due_time(post).isoformat()}) «{post['title']}»")
     if os.environ.get("DRY_RUN") == "1":
         print("Пробный запуск — в канал ничего не отправлено.\n---\n" + caption(post))
         return
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
-        sys.exit("Нет секрета TELEGRAM_BOT_TOKEN — добавьте его в Settings → Secrets and variables → Actions.")
+        sys.exit("Нет секрета TELEGRAM_BOT_TOKEN.")
+    if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") != "refs/heads/main":
+        sys.exit("Реальная отправка разрешена только из main.")
     channel = os.environ.get("TELEGRAM_CHANNEL") or "@MedFitnes"
-    res = send(token, channel, post)
-    if not res.get("ok"):
-        sys.exit(f"Telegram отказал: {res.get('description')}")
-    post["status"] = "published"
-    post["published_at"] = now.isoformat(timespec="minutes")
-    post["message_id"] = res["result"]["message_id"]
-    # Карточка уже в канале — отмечаем сразу, чтобы при сбое вложения она не ушла повторно.
-    POSTS.write_text(json.dumps(posts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"Опубликовано: https://t.me/{channel.lstrip('@')}/{post['message_id']}")
-    if attached:
-        res = send_media(token, channel, post, *attached)
-        if not res.get("ok"):
-            post["media_error"] = res.get("description")
-            POSTS.write_text(json.dumps(posts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            sys.exit(f"Карточка вышла, но Telegram не принял вложение: {res.get('description')}. "
-                     f"Отправьте его вручную ответом на https://t.me/{channel.lstrip('@')}/{post['message_id']}")
-        post["media_message_id"] = res["result"]["message_id"]
-        POSTS.write_text(json.dumps(posts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"Вложение: https://t.me/{channel.lstrip('@')}/{post['media_message_id']}")
+    if channel.lower() != "@medfitnes":
+        sys.exit("Неверный канал: разрешён только @MedFitnes.")
+    # Конкурентные попытки защищены обязательным успешным push резерва.
+    publish_one(posts, post, attached, token, channel)
+    if blocked:
+        sys.exit("Есть публикации, ожидающие сверки.")
 
 
 if __name__ == "__main__":
